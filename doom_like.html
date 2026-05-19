@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Doom-like 3D Shooter</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: sans-serif; }
+        #score {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            padding: 5px 10px;
+            background: rgba(0,0,0,0.5);
+            color: white;
+            border-radius: 3px;
+            font-size: 1.2em;
+        }
+        #instructions {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            padding: 5px 10px;
+            background: rgba(0,0,0,0.5);
+            color: white;
+            border-radius: 3px;
+            font-size: 0.9em;
+        }
+        canvas { display: block; }
+    </style>
+</head>
+<body>
+    <div id="score">Score: 0</div>
+    <div id="instructions">
+        WASD to move, Mouse to look, Left Click to shoot
+    </div>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script>
+        // ==== Initialize Three.js ====
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x7f7f7f); // gray background
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        // ==== Lighting ====
+        const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 1.2);
+        hemiLight.position.set(0, 50, 0);
+        scene.add(hemiLight);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+        dirLight.position.set(-30, 50, -10);
+        scene.add(dirLight);
+
+        // ==== Floor ====
+        const floorGeometry = new THREE.PlaneGeometry(200, 200);
+        const floorMaterial = new THREE.MeshStandardMaterial({ color: 0x222222 });
+        const floor = new THREE.Mesh(floorGeometry, floorMaterial);
+        floor.rotation.x = -Math.PI / 2;
+        floor.receiveShadow = true;
+        scene.add(floor);
+
+        // ==== Simple Maze Walls ====
+        const wallMaterial = new THREE.MeshStandardMaterial({ color: 0x555555 });
+        const wallHeight = 3;
+        const wallThickness = 0.2;
+        const wallLength = 20;
+        function addWall(x, z, rx = 0, rz = 0) {
+            const wall = new THREE.Mesh(
+                new THREE.BoxGeometry(wallLength, wallHeight, wallThickness),
+                wallMaterial
+            );
+            wall.position.set(x, wallHeight / 2, z);
+            wall.rotation.y = THREE.MathUtils.degToRad(rx);
+            wall.rotation.x = THREE.MathUtils.degToRad(rz);
+            wall.castShadow = true;
+            wall.receiveShadow = true;
+            scene.add(wall);
+            return wall;
+        }
+        // Create a simple corridor
+        addWall(0, -wallLength/2, 0, 90); // north-south wall at z = -10
+        addWall(0, wallLength/2, 0, 90);  // at z = +10
+        addWall(-wallLength/2, 0, 90);    // east-west wall at x = -10
+        addWall(wallLength/2, 0, 90);     // at x = +10
+        // inner walls to make obstacles
+        addWall(-5, -5, 0, 90);
+        addWall(5, 5, 0, 90);
+        addWall(-5, 5, 90);
+        addWall(5, -5, 90);
+
+        // ==== Player Controls ====
+        const player = {
+            position: new THREE.Vector3(0, 1.5, 0),
+            velocity: new THREE.Vector3(),
+            direction: new THREE.Vector3(),
+            speed: 5,
+            height: 1.5,
+            canJump: false,
+            jumpVelocity: 0,
+            gravity: -20
+        };
+        const keys = { w: false, a: false, s: false, d: false };
+        const mouseDelta = new THREE.Vector2();
+
+        // Pointer lock for mouse look
+        renderer.domElement.addEventListener('click', () => {
+            renderer.domElement.requestPointerLock();
+        });
+        document.addEventListener('pointerlockchange', () => {
+            const controlsEnabled = document.pointerLockElement === renderer.domElement;
+        });
+
+        document.addEventListener('keydown', (e) => {
+            switch (e.code) {
+                case 'KeyW': keys.w = true; break;
+                case 'KeyA': keys.a = true; break;
+                case 'KeyS': keys.s = true; break;
+                case 'KeyD': keys.d = true; break;
+                case 'Space': if (player.canJump) { player.jumpVelocity = 8; player.canJump = false; } break;
+            }
+        });
+        document.addEventListener('keyup', (e) => {
+            switch (e.code) {
+                case 'KeyW': keys.w = false; break;
+                case 'KeyA': keys.a = false; break;
+                case 'KeyS': keys.s = false; break;
+                case 'KeyD': keys.d = false; break;
+            }
+        });
+        document.addEventListener('mousemove', (e) => {
+            if (document.pointerLockElement === renderer.domElement) {
+                mouseDelta.set(e.movementX, e.movementY);
+            }
+        });
+
+        // ==== Bullets ====
+        const bullets = [];
+        const BULLET_SPEED = 30;
+        const BULLET_SIZE = 0.1;
+        function shoot() {
+            // Create bullet mesh
+            const bulletGeo = new THREE.SphereGeometry(BULLET_SIZE, 8, 8);
+            const bulletMat = new THREE.MeshBasicMaterial({ color: 0xffaa00 });
+            const bullet = new THREE.Mesh(bulletGeo, bulletMat);
+            // Position at camera
+            bullet.position.copy(camera.position);
+            // Direction from camera
+            bullet.direction = new THREE.Vector3();
+            camera.getWorldDirection(bullet.direction);
+            bullet.direction.multiplyScalar(BULLET_SPEED);
+            scene.add(bullet);
+            bullets.push(bullet);
+            playShootSound();
+        }
+        renderer.domElement.addEventListener('click', (e) => {
+            if (document.pointerLockElement === renderer.domElement) {
+                shoot();
+            }
+        });
+
+        // ==== Enemies ====
+        const enemies = [];
+        const ENEMY_COUNT = 8;
+        const ENEMY_SIZE = 1;
+        const ENEMY_SPEED = 1.5;
+        function createEnemy() {
+            const geo = new THREE.BoxGeometry(ENEMY_SIZE, ENEMY_SIZE, ENEMY_SIZE);
+            const mat = new THREE.MeshStandardMaterial({ color: 0xff0000 });
+            const mesh = new THREE.Mesh(geo, mat);
+            // Random position in maze bounds
+            const range = 15;
+            mesh.position.set(
+                (Math.random() - 0.5) * range * 2,
+                ENEMY_SIZE / 2,
+                (Math.random() - 0.5) * range * 2
+            );
+            // Avoid spawning inside walls (simple check: keep away from walls)
+            // For simplicity, we just accept any position
+            scene.add(mesh);
+            return { mesh, health: 1 };
+        }
+        for (let i = 0; i < ENEMY_COUNT; i++) {
+            enemies.push(createEnemy());
+        }
+
+        // ==== Score ====
+        let score = 0;
+        const scoreDiv = document.getElementById('score');
+
+        // ==== Sound ====
+        let audioContext = null;
+        function initAudio() {
+            if (!audioContext) {
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            }
+            return audioContext;
+        }
+        function playShootSound() {
+            const ctx = initAudio();
+            const oscillator = ctx.createOscillator();
+            const gain = ctx.createGain();
+            oscillator.type = 'square';
+            oscillator.frequency.setValueAtTime(200, ctx.currentTime);
+            oscillator.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.2);
+            gain.gain.setValueAtTime(0.2, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.2);
+            oscillator.connect(gain);
+            gain.connect(ctx.destination);
+            oscillator.start();
+            oscillator.stop(ctx.currentTime + 0.25);
+        }
+        function playHitSound() {
+            const ctx = initAudio();
+            const oscillator = ctx.createOscillator();
+            const gain = ctx.createGain();
+            oscillator.type = 'noise';
+            oscillator.frequency.setValueAtTime(100, ctx.currentTime);
+            gain.gain.setValueAtTime(0.3, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3);
+            oscillator.connect(gain);
+            gain.connect(ctx.destination);
+            oscillator.start();
+            oscillator.stop(ctx.currentTime + 0.35);
+        }
+        // Background music: low drone
+        function startBackgroundMusic() {
+            const ctx = initAudio();
+            const oscillator = ctx.createOscillator();
+            const gain = ctx.createGain();
+            oscillator.type = 'sine';
+            oscillator.frequency.setValueAtTime(60, ctx.currentTime); // low C
+            gain.gain.setValueAtTime(0.05, ctx.currentTime);
+            oscillator.connect(gain);
+            gain.connect(ctx.destination);
+            oscillator.start();
+            // we'll keep it running; no stop
+        }
+        // Resume audio context on user interaction
+        function resumeAudio() {
+            if (audioContext && audioContext.state === 'suspended') {
+                audioContext.resume();
+            }
+        }
+        document.addEventListener('click', resumeAudio);
+        document.addEventListener('keydown', resumeAudio);
+        startBackgroundMusic();
+
+        // ==== Animation Loop ====
+        const clock = new THREE.Clock();
+        function animate() {
+            requestAnimationFrame(animate);
+            const delta = clock.getDelta();
+
+            // Update player movement based on keys and mouse look
+            const moveSpeed = player.speed * delta;
+            const rotSpeed = 2; // radians per second per pixel
+            // Apply mouse look
+            camera.rotation.y -= mouseDelta.x * rotSpeed * delta * 0.1;
+            camera.rotation.x -= mouseDelta.y * rotSpeed * delta * 0.1;
+            // Clamp vertical look
+            camera.rotation.x = Math.max(-Math.PI/2, Math.min(Math.PI/2, camera.rotation.x));
+            // Reset mouse delta
+            mouseDelta.set(0,0);
+
+            // Calculate forward and right vectors based on camera yaw (ignoring pitch for floor movement)
+            const yaw = camera.rotation.y;
+            player.direction.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
+            const right = new THREE.Vector3(-player.direction.z, 0, player.direction.x);
+
+            // Apply movement
+            player.velocity.set(0,0,0);
+            if (keys.w) player.velocity.add(player.direction);
+            if (keys.s) player.velocity.sub(player.direction);
+            if (keys.d) player.velocity.add(right);
+            if (keys.a) player.velocity.sub(right);
+            if (player.velocity.length() > 0) {
+                player.velocity.normalize().multiplyScalar(moveSpeed);
+            }
+
+            // Apply gravity and jumping
+            player.velocity.y += player.gravity * delta;
+            if (!player.canJump) {
+                player.velocity.y += player.jumpVelocity;
+                player.jumpVelocity = 0;
+            }
+            // Simple ground collision (floor at y=0)
+            const newY = player.position.y + player.velocity.y;
+            if (newY < player.height) {
+                player.position.y = player.height;
+                player.velocity.y = 0;
+                player.canJump = true;
+            } else {
+                player.position.y = newY;
+                player.canJump = false;
+            }
+
+            // Update position with collision against walls (simple bounding box)
+            // For simplicity, we just move and then correct if inside any wall
+            // We'll treat walls as boxes; we can approximate by checking distance to wall planes.
+            // Since we have few walls, we can implement simple AABB collision.
+            const playerRadius = 0.3;
+            const playerHeight = player.height;
+            // Move X
+            player.position.x += player.velocity.x;
+            // Check wall collision on X axis
+            scene.traverse((obj) => {
+                if (obj.isMesh && obj !== floor && obj.geometry.type === 'BoxGeometry') {
+                    const box = new THREE.Box3().setFromObject(obj);
+                    if (box.intersectsBox(new THREE.Box3(
+                        new THREE.Vector3(player.position.x - playerRadius, player.position.y, player.position.z - playerRadius),
+                        new THREE.Vector3(player.position.x + playerRadius, player.position.y + playerHeight, player.position.z + playerRadius)
+                    ))) {
+                        // Collision: revert X movement
+                        player.position.x -= player.velocity.x;
+                    }
+                }
+            });
+            // Move Z
+            player.position.z += player.velocity.z;
+            scene.traverse((obj) => {
+                if (obj.isMesh && obj !== floor && obj.geometry.type === 'BoxGeometry') {
+                    const box = new THREE.Box3().setFromObject(obj);
+                    if (box.intersectsBox(new THREE.Box3(
+                        new THREE.Vector3(player.position.x - playerRadius, player.position.y, player.position.z - playerRadius),
+                        new THREE.Vector3(player.position.x + playerRadius, player.position.y + playerHeight, player.position.z + playerRadius)
+                    ))) {
+                        player.position.z -= player.velocity.z;
+                    }
+                }
+            });
+
+            // Update camera position to match player (eye height)
+            camera.position.copy(player.position);
+
+            // Update bullets
+            for (let i = bullets.length - 1; i >= 0; i--) {
+                const b = bullets[i];
+                b.position.add(b.direction.clone().multiplyScalar(delta));
+                // Remove if far away
+                if (b.position.distanceTo(player.position) > 100) {
+                    scene.remove(b);
+                    bullets.splice(i,1);
+                    continue;
+                }
+                // Check collision with enemies
+                for (let j = enemies.length - 1; j >= 0; j--) {
+                    const e = enemies[j];
+                    const distance = b.position.distanceTo(e.mesh.position);
+                    if (distance < ENEMY_SIZE/2 + BULLET_SIZE) {
+                        // Hit!
+                        playHitSound();
+                        scene.remove(b);
+                        bullets.splice(i,1);
+                        scene.remove(e.mesh);
+                        enemies.splice(j,1);
+                        score += 10;
+                        scoreDiv.textContent = `Score: ${score}`;
+                        // Spawn a new enemy to keep count
+                        enemies.push(createEnemy());
+                        break;
+                    }
+                }
+            }
+
+            // Update enemies (simple chase)
+            for (const e of enemies) {
+                const vec = new THREE.Vector3().subVectors(player.position, e.mesh.position).normalize();
+                e.mesh.position.add(vec.multiplyScalar(ENEMY_SPEED * delta));
+                // Keep enemies above floor
+                e.mesh.position.y = ENEMY_SIZE/2;
+            }
+
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        // ==== Resize Handling ====
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
